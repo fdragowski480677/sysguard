@@ -34,8 +34,19 @@ class Finding:
     detail: str
     evidence: dict = field(default_factory=dict)
     remediation: str = ""
+    # Stable identity used to match a finding across scans (baseline/diff).
+    # Most titles are already a stable identifier; detectors whose title is
+    # not unique (e.g. the same title for different LD_PRELOAD values) set an
+    # explicit key so two distinct findings don't collapse into one.
+    key: str = ""
+
+    def fingerprint(self) -> str:
+        """A stable identity for this finding, independent of volatile data
+        like PIDs or counts, used to diff one scan against another."""
+        return self.key or f"{self.category}|{self.title}"
 
     def to_dict(self) -> dict:
         data = asdict(self)
         data["severity"] = self.severity.label
+        data["fingerprint"] = self.fingerprint()
         return data
