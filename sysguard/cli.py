@@ -107,7 +107,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"Could not read baseline {args.baseline}: {exc}", file=sys.stderr)
             return 1
-        diff = diff_findings(result.sorted_findings(), base)
+        diff = diff_findings(
+            result.sorted_findings(), base, ran_as_root=result.ran_as_root
+        )
         if args.json:
             print(json.dumps(diff.to_dict(), indent=2))
         else:
@@ -174,6 +176,9 @@ def _print_diff(diff: DiffResult, min_sev: Severity, use_color: bool, path: str)
     print(f"  Taken at: {_fmt_time(diff.baseline_created_at)}")
     print(f"  NEW: {len(diff.new)}   RESOLVED: {len(diff.resolved)}   "
           f"CHANGED: {len(diff.changed)}   unchanged: {len(diff.unchanged)}")
+    if diff.privilege_mismatch:
+        print("  Note: only one of the two scans ran as root. They see different")
+        print("  things, so expect differences that are not real changes.")
     print("-" * 70)
 
     if not (new or changed or resolved):

@@ -13,6 +13,7 @@ Design notes
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import re
 import stat
@@ -20,6 +21,42 @@ import subprocess
 
 from . import netinfo, procinfo
 from .findings import Finding, Severity
+
+# ---------------------------------------------------------------------------
+# Identities, for comparing scans (see baseline.py)
+# ---------------------------------------------------------------------------
+#
+# A finding's identity must be narrow enough that a second threat is never
+# taken for one that was there before, so it names the exact program or file
+# and not just the title shown to the user. It must leave out what changes by
+# itself, such as PIDs and local port numbers.
+
+_INTERPRETER_RE = re.compile(
+    r"^(python|perl|ruby|node|nodejs|deno|bun|php|lua|tclsh|wish|java|mono|dotnet"
+    r"|busybox|pwsh|(ba|da|z|k)?sh)[\d.]*$"
+)
+
+
+def _digest(text: str) -> str:
+    """A short stand-in for text that is long, or that could hold secrets."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _program_id(proc: procinfo.Process) -> str:
+    """Which program a process runs, whatever its PID is.
+
+    That is its executable, and the command line as well where the executable
+    alone says too little: an interpreter can run any script, and without root
+    the executables of other users' processes are not readable.
+    """
+    name = os.path.basename(proc.exe)
+    ident = proc.exe or f"({proc.comm})"
+    if proc.exe_deleted:
+        ident += " (deleted)"
+    if not proc.exe or _INTERPRETER_RE.match(name):
+        ident += f" cmdline:{_digest(proc.cmdline)}"
+    return ident
+
 
 # ---------------------------------------------------------------------------
 # 1. Input-device monitors  (the classic software keylogger technique)
@@ -77,6 +114,7 @@ def detect_input_monitors() -> list[Finding]:
                 category="input-monitor",
                 title=f"Input-device reader: {name}",
                 severity=severity,
+                key=f"input-monitor|{_program_id(proc)}",
                 detail=detail,
                 evidence={
                     "pid": proc.pid,
@@ -117,6 +155,7 @@ def detect_suspicious_processes() -> list[Finding]:
                 category="suspicious-process",
                 title=f"Suspicious process: {name}",
                 severity=Severity.HIGH,
+                key=f"suspicious-process|{_program_id(proc)}",
                 detail=(
                     f"Process '{name}' (PID {proc.pid}) is suspicious because "
                     + "; ".join(reasons)
@@ -155,6 +194,11 @@ def detect_network() -> list[Finding]:
             return f"PID {pid}"
         return f"{proc.comm or proc.exe or 'unknown'} (PID {pid})"
 
+    def owner_id(inode: int) -> str:
+        pid = inode_pid.get(inode)
+        proc = None if pid is None else procinfo.read_process(pid, with_fds=False)
+        return "?" if proc is None else _program_id(proc)
+
     for conn in netinfo.all_connections():
         if conn.state == "LISTEN":
             # Listening on all interfaces is more exposed than loopback-only.
@@ -164,6 +208,10 @@ def detect_network() -> list[Finding]:
                     category="network",
                     title=f"Listening port {conn.local_port}/{conn.proto}",
                     severity=Severity.LOW if exposed else Severity.INFO,
+                    key=(
+                        f"network|listen|{conn.proto}|{conn.local_ip}:{conn.local_port}"
+                        f"|{owner_id(conn.inode)}"
+                    ),
                     detail=(
                         f"{conn.proto} is listening on {conn.local_ip}:{conn.local_port}"
                         + (" (reachable from the network)" if exposed else " (loopback only)")
@@ -187,6 +235,10 @@ def detect_network() -> list[Finding]:
                     category="network",
                     title=f"Outbound connection to {conn.remote_ip}:{conn.remote_port}",
                     severity=Severity.INFO,
+                    key=(
+                        f"network|outbound|{conn.proto}|{conn.remote_ip}:{conn.remote_port}"
+                        f"|{owner_id(conn.inode)}"
+                    ),
                     detail=(
                         f"Established {conn.proto} connection "
                         f"{conn.local_ip}:{conn.local_port} -> "
@@ -247,6 +299,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title="User crontab present",
                     severity=Severity.MEDIUM if hits else Severity.INFO,
+                    key=f"persistence|crontab|{_digest(out.stdout)}",
                     detail=(
                         "Your user crontab contains scheduled jobs."
                         + (f" Suspicious lines: {hits}" if hits else
@@ -281,6 +334,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title=f"Autostart entry: {entry}",
                     severity=Severity.MEDIUM if hits else Severity.INFO,
+                    key=f"persistence|autostart|{path}|{_digest(content)}",
                     detail=(
                         f"A desktop autostart entry will run at login. {exec_line}"
                         + (f" Suspicious content: {hits}" if hits else "")
@@ -295,16 +349,23 @@ def detect_persistence() -> list[Finding]:
     if os.path.isdir(sysd_user):
         for entry in sorted(os.listdir(sysd_user)):
             if entry.endswith(".service"):
+                path = os.path.join(sysd_user, entry)
+                try:
+                    with open(path, "r", errors="replace") as fh:
+                        content = fh.read()
+                except OSError:
+                    content = ""
                 findings.append(
                     Finding(
                         category="persistence",
                         title=f"systemd user service: {entry}",
                         severity=Severity.LOW,
+                        key=f"persistence|systemd-user|{path}|{_digest(content)}",
                         detail=(
                             f"A user-level systemd service '{entry}' is installed and "
                             "may start automatically. Confirm it is one you created."
                         ),
-                        evidence={"path": os.path.join(sysd_user, entry)},
+                        evidence={"path": path},
                         remediation="Inspect with 'systemctl --user cat' and disable if unknown.",
                     )
                 )
@@ -326,6 +387,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title=f"Suspicious lines in {rc}",
                     severity=Severity.HIGH,
+                    key=f"persistence|rc|{path}|{_digest(chr(10).join(hits))}",
                     detail=(
                         f"Your {rc} contains lines that match known malicious "
                         f"patterns (download-and-run, reverse shells, etc.): {hits}"
@@ -381,6 +443,7 @@ def detect_suid() -> list[Finding]:
                             category="privilege",
                             title=f"Unusual SUID-root binary: {name}",
                             severity=Severity.MEDIUM,
+                            key=f"privilege|suid|{path}",
                             detail=(
                                 f"{path} is SUID and owned by root, so it runs with "
                                 "root privileges for any user. It is not on the list "
@@ -609,20 +672,21 @@ def detect_ld_preload() -> list[Finding]:
                 lines = fh.read().splitlines()
         except OSError:
             continue
-        found_vars = set()
+        found_vars: dict[str, list[str]] = {}
         for line in lines:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue  # ignore comments to avoid false positives
             match = _LD_PERSIST_RE.search(stripped)
             if match:
-                found_vars.add(match.group(1).upper())
+                found_vars.setdefault(match.group(1).upper(), []).append(stripped)
         for var in sorted(found_vars):
             findings.append(
                 Finding(
                     category="ld-preload",
                     title=f"{var} persisted in {path}",
                     severity=Severity.HIGH,
+                    key=f"ld-preload|persisted|{path}|{var}|{_digest(chr(10).join(found_vars[var]))}",
                     detail=(
                         f"{path} sets {var}. This makes a library preload persistent "
                         "across logins/reboots for affected shells (or the whole "

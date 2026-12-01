@@ -35,9 +35,9 @@ class Finding:
     evidence: dict = field(default_factory=dict)
     remediation: str = ""
     # Stable identity used to match a finding across scans (baseline/diff).
-    # Most titles are already a stable identifier; detectors whose title is
-    # not unique (e.g. the same title for different LD_PRELOAD values) set an
-    # explicit key so two distinct findings don't collapse into one.
+    # Detectors set an explicit key naming the exact program or file, because
+    # titles are not unique: two findings must not collapse into one. Without
+    # a key the category and title are used.
     key: str = ""
 
     def fingerprint(self) -> str:
