@@ -580,6 +580,9 @@ def detect_ld_preload() -> list[Finding]:
                 category="ld-preload",
                 title=f"{var} set in running process(es)",
                 severity=sev,
+                # Identity is the (variable, value) pair, not the PIDs, which
+                # churn as processes restart. Keeps the baseline diff stable.
+                key=f"ld-preload|env|{var}={value}",
                 detail=detail,
                 evidence={"variable": var, "value": value, "pids": pids[:50]},
                 remediation=(
