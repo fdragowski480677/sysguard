@@ -475,5 +475,38 @@ class EngineTests(unittest.TestCase):
         self.assertIsInstance(result.sorted_findings(), list)
 
 
+class GuiHelperTests(unittest.TestCase):
+    """The GUI's row-normalisation helpers (no Tk display required)."""
+
+    def test_row_from_finding_carries_fields_and_status(self):
+        from sysguard import gui
+        f = Finding("net", "Listening port 22/tcp", Severity.LOW, "detail",
+                    {"port": 22}, "close it")
+        row = gui._row_from_finding(f, "NEW")
+        self.assertEqual(row.status, "NEW")
+        self.assertEqual(row.severity, "LOW")
+        self.assertEqual(row.category, "net")
+        self.assertEqual(row.title, "Listening port 22/tcp")
+        self.assertEqual(row.evidence, {"port": 22})
+
+    def test_row_from_finding_defaults_to_no_status(self):
+        from sysguard import gui
+        f = Finding("c", "t", Severity.INFO, "d")
+        self.assertEqual(gui._row_from_finding(f).status, "")
+
+    def test_row_from_dict_tolerates_missing_keys(self):
+        from sysguard import gui
+        row = gui._row_from_dict({"severity": "HIGH", "title": "gone"}, "RESOLVED")
+        self.assertEqual(row.status, "RESOLVED")
+        self.assertEqual(row.severity, "HIGH")
+        self.assertEqual(row.title, "gone")
+        self.assertEqual(row.remediation, "")   # defaulted
+        self.assertEqual(row.evidence, {})       # defaulted
+
+    def test_fmt_time_handles_zero(self):
+        from sysguard import gui
+        self.assertEqual(gui._fmt_time(0), "unknown time")
+
+
 if __name__ == "__main__":
     unittest.main()
