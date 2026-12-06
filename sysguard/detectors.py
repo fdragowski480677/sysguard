@@ -21,6 +21,7 @@ import subprocess
 
 from . import netinfo, procinfo
 from .findings import Finding, Severity
+from .kmods import detect_kernel_modules
 
 # ---------------------------------------------------------------------------
 # Identities, for comparing scans (see baseline.py)
@@ -788,4 +789,5 @@ ALL_DETECTORS = {
     "privilege-suid": detect_suid,
     "privilege-path": detect_writable_path,
     "ld-preload": detect_ld_preload,
+    "kernel-module": detect_kernel_modules,
 }

@@ -527,6 +527,157 @@ class EngineTests(unittest.TestCase):
         self.assertIsInstance(result.sorted_findings(), list)
 
 
+class KernelModuleTests(unittest.TestCase):
+    """The kernel-module check, driven by fake /proc and /sys trees."""
+
+    def setUp(self):
+        from sysguard import kmods
+        self.kmods = kmods
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.proc_modules = os.path.join(self.root, "proc_modules")
+        self.sys_module = os.path.join(self.root, "sys_module")
+        self.tainted = os.path.join(self.root, "tainted")
+        self.dep = os.path.join(self.root, "modules.dep")
+        os.makedirs(self.sys_module)
+        self.write(self.proc_modules, "")
+        self.write(self.tainted, "0\n")
+        self.write(self.dep, "")
+        self.boot = os.path.join(self.root, "boot_modules")
+        patches = [
+            mock.patch.object(kmods, "PROC_MODULES", self.proc_modules),
+            mock.patch.object(kmods, "SYS_MODULE_DIR", self.sys_module),
+            mock.patch.object(kmods, "PROC_TAINTED", self.tainted),
+            mock.patch.object(kmods, "modules_dep_path", lambda: self.dep),
+            mock.patch.object(kmods, "BOOT_MODULE_FILES", (self.boot,)),
+            mock.patch.object(kmods, "BOOT_MODULE_GLOBS", ()),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as fh:
+            fh.write(text)
+
+    def add_sysfs(self, name, loadable=True):
+        d = os.path.join(self.sys_module, name)
+        os.makedirs(d, exist_ok=True)
+        if loadable:
+            self.write(os.path.join(d, "initstate"), "live\n")
+
+    def run_check(self):
+        return self.kmods.detect_kernel_modules()
+
+    def titles(self, findings):
+        return [f.title for f in findings]
+
+    def test_healthy_system_has_no_findings(self):
+        self.write(self.proc_modules, "kvm 1007616 0 - Live 0x0\next4 999 1 - Live 0x0\n")
+        self.write(self.dep, "kernel/arch/x86/kvm/kvm.ko.zst:\nkernel/fs/ext4/ext4.ko.xz:\n")
+        self.add_sysfs("kvm")
+        self.add_sysfs("ext4")
+        self.assertEqual(self.run_check(), [])
+
+    def test_parse_proc_modules_reads_taint_flags(self):
+        self.write(
+            self.proc_modules,
+            "plain 16 0 - Live 0x0\nnvidia 99 3 nvidia_uvm, Live 0x0 (PO)\n"
+            "my-mod 1 0 - Live 0x0 (OE)\n",
+        )
+        mods = self.kmods.read_proc_modules()
+        self.assertEqual(mods["plain"], "")
+        self.assertEqual(mods["nvidia"], "PO")
+        self.assertEqual(mods["my_mod"], "OE")  # '-' normalised to '_'
+
+    def test_module_hidden_from_proc_but_in_sysfs_is_high(self):
+        self.write(self.proc_modules, "kvm 1 0 - Live 0x0\n")
+        self.add_sysfs("kvm")
+        self.add_sysfs("sneaky")  # in sysfs, not in /proc/modules
+        found = [f for f in self.run_check() if "Hidden" in f.title]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].severity, Severity.HIGH)
+        self.assertEqual(found[0].evidence["module"], "sneaky")
+
+    def test_builtin_code_without_initstate_is_not_hidden(self):
+        self.add_sysfs("printk", loadable=False)  # built-in: no initstate file
+        self.assertEqual([f for f in self.run_check() if "Hidden" in f.title], [])
+
+    def test_module_loaded_during_the_check_is_not_reported_hidden(self):
+        # Not in the first listing, in sysfs, and present when re-listed:
+        # it was loaded mid-scan, not hidden.
+        self.add_sysfs("latecomer")
+        first_listing = {}  # taken before the module appeared
+        with mock.patch.object(
+            self.kmods, "read_proc_modules", lambda: {"latecomer": ""}  # the re-list
+        ):
+            found = self.kmods._hidden_modules(first_listing)
+        self.assertEqual(found, [])
+        # ...whereas a module that never shows up in either listing is hidden.
+        with mock.patch.object(self.kmods, "read_proc_modules", lambda: {}):
+            self.assertEqual(self.kmods._hidden_modules(first_listing), ["latecomer"])
+
+    def test_module_outside_installed_tree_is_medium(self):
+        self.write(self.proc_modules, "kvm 1 0 - Live 0x0\nrootkit 1 0 - Live 0x0\n")
+        self.write(self.dep, "kernel/arch/x86/kvm/kvm.ko:\n")
+        found = [f for f in self.run_check() if "outside the installed tree" in f.title]
+        self.assertEqual([f.evidence["module"] for f in found], ["rootkit"])
+        self.assertEqual(found[0].severity, Severity.MEDIUM)
+
+    def test_foreign_check_is_skipped_without_modules_dep(self):
+        os.remove(self.dep)  # stock WSL kernels have no installed tree
+        self.write(self.proc_modules, "whatever 1 0 - Live 0x0\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_modules_dep_names_ignore_compression_and_dashes(self):
+        self.write(self.dep, "updates/dkms/my-driver.ko.zst:\nkernel/x/y.ko.gz: z.ko\n")
+        self.assertEqual(self.kmods.read_modules_dep(), {"my_driver", "y"})
+
+    def test_unsigned_out_of_tree_module_is_low_and_forced_is_medium(self):
+        self.write(
+            self.proc_modules,
+            "vendor 1 0 - Live 0x0 (OE)\nforced 1 0 - Live 0x0 (F)\n",
+        )
+        self.write(self.dep, "a/vendor.ko:\nb/forced.ko:\n")
+        by_name = {f.evidence["module"]: f for f in self.run_check() if "Flagged" in f.title}
+        self.assertEqual(by_name["vendor"].severity, Severity.LOW)
+        self.assertEqual(by_name["forced"].severity, Severity.MEDIUM)
+
+    def test_kernel_taint_severity_depends_on_the_bit(self):
+        self.write(self.tainted, str(1 << 12))  # out-of-tree module loaded
+        f = [x for x in self.run_check() if x.title == "Kernel is tainted"][0]
+        self.assertEqual(f.severity, Severity.LOW)
+        self.write(self.tainted, str(1 << 9))  # a kernel warning: not about trust
+        f = [x for x in self.run_check() if x.title == "Kernel is tainted"][0]
+        self.assertEqual(f.severity, Severity.INFO)
+
+    def test_boot_module_list_ignores_comments_and_flags_foreign_names(self):
+        self.write(self.dep, "kernel/a/loop.ko:\n")
+        self.write(self.boot, "# a comment\nloop\nevil_mod\n")
+        found = [f for f in self.run_check() if f.title.startswith("Modules loaded at boot")]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].evidence["modules"], ["loop", "evil_mod"])
+        self.assertEqual(found[0].evidence["not_installed"], ["evil_mod"])
+        self.assertEqual(found[0].severity, Severity.MEDIUM)
+
+    def test_boot_module_file_with_only_comments_is_silent(self):
+        self.write(self.boot, "# nothing here\n\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_identities_name_the_module_and_are_stable(self):
+        self.write(self.proc_modules, "a 1 0 - Live 0x0 (O)\nb 1 0 - Live 0x0 (O)\n")
+        self.write(self.dep, "x/a.ko:\nx/b.ko:\n")
+        first = {f.fingerprint() for f in self.run_check()}
+        second = {f.fingerprint() for f in self.run_check()}
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)  # one per module, not one shared identity
+
+    def test_registered_with_the_engine(self):
+        self.assertIn("kernel-module", detectors.ALL_DETECTORS)
+
+
 class GuiHelperTests(unittest.TestCase):
     """The GUI's row-normalisation helpers (no Tk display required)."""
 
