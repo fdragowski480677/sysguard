@@ -11,7 +11,9 @@ permissions:
 jobs:
   test:
     name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    # Pinned rather than ubuntu-latest: python-versions has no 3.9 build for the
+    # newest image, and the declared minimum must actually be tested.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
