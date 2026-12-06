@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=sysguard
+GenericName=Local threat scanner
+Comment=Read-only scanner for keyloggers and other local threats
+Exec=sysguard-gui
+Icon=security-medium
+Terminal=false
+Categories=System;Security;Utility;
+Keywords=security;keylogger;malware;rootkit;scanner;
+StartupNotify=true
