@@ -6,6 +6,7 @@ import time
 import traceback
 from collections.abc import Callable, Iterable
 
+from . import allowlist as _allowlist
 from . import procinfo
 from .detectors import ALL_DETECTORS
 from .findings import Finding, Severity
@@ -18,6 +19,7 @@ class ScanResult:
         self.started_at: float = 0.0
         self.finished_at: float = 0.0
         self.ran_as_root: bool = False
+        self.allowlisted: int = 0  # findings lowered by the hash allowlist
 
     @property
     def duration(self) -> float:
@@ -38,6 +40,7 @@ class ScanResult:
             "finished_at": self.finished_at,
             "duration_seconds": round(self.duration, 3),
             "ran_as_root": self.ran_as_root,
+            "allowlisted": self.allowlisted,
             "counts": self.counts(),
             "findings": [f.to_dict() for f in self.sorted_findings()],
             "errors": [{"detector": d, "error": e} for d, e in self.errors],
@@ -48,11 +51,16 @@ def run_scan(
     selected: Iterable[str] | None = None,
     *,
     progress: Callable[[str, int, int], None] | None = None,
+    allowlist: dict[str, dict] | None = None,
 ) -> ScanResult:
     """Run the chosen detectors (all by default).
 
     ``progress`` is an optional callback ``(detector_name, index, total)``
     invoked before each detector, so a GUI can show progress.
+
+    ``allowlist`` is a ``{sha256: entry}`` mapping (see ``allowlist.py``). Files
+    behind findings are hashed, and findings whose hash is on it are lowered to
+    INFO. Without one, findings are still annotated with their file's hash.
     """
     names = list(selected) if selected is not None else list(ALL_DETECTORS)
     total = len(names)
@@ -72,6 +80,13 @@ def run_scan(
             result.findings.extend(detector())
         except Exception:  # noqa: BLE001 - one bad detector must not kill the scan
             result.errors.append((name, traceback.format_exc()))
+
+    try:
+        result.findings, result.allowlisted = _allowlist.apply_allowlist(
+            result.findings, allowlist or {}
+        )
+    except Exception:  # noqa: BLE001 - hashing is a bonus; never lose the scan
+        result.errors.append(("allowlist", traceback.format_exc()))
 
     result.finished_at = time.time()
     return result

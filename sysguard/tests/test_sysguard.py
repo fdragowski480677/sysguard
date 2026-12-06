@@ -678,6 +678,200 @@ class KernelModuleTests(unittest.TestCase):
         self.assertIn("kernel-module", detectors.ALL_DETECTORS)
 
 
+class AllowlistTests(unittest.TestCase):
+    def setUp(self):
+        from sysguard import allowlist
+        self.al = allowlist
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.list_path = os.path.join(self.dir, "allow.json")
+
+    def make_file(self, name, content=b"payload"):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        return path
+
+    def suid_finding(self, path, severity=Severity.HIGH):
+        return Finding("privilege", f"SUID {path}", severity, "detail",
+                       {"path": path}, key=f"privilege|suid|{path}")
+
+    # -- hashing ---------------------------------------------------------
+    def test_sha256_file_hashes_content_not_name(self):
+        a = self.make_file("a", b"same")
+        b = self.make_file("b", b"same")
+        c = self.make_file("c", b"different")
+        self.assertEqual(self.al.sha256_file(a), self.al.sha256_file(b))
+        self.assertNotEqual(self.al.sha256_file(a), self.al.sha256_file(c))
+        self.assertEqual(len(self.al.sha256_file(a)), 64)
+
+    def test_sha256_file_refuses_directories_and_missing_files(self):
+        self.assertIsNone(self.al.sha256_file(self.dir))
+        self.assertIsNone(self.al.sha256_file(os.path.join(self.dir, "nope")))
+
+    def test_sha256_file_refuses_oversized_files(self):
+        path = self.make_file("big", b"x" * 100)
+        with mock.patch.object(self.al, "MAX_HASH_BYTES", 10):
+            self.assertIsNone(self.al.sha256_file(path))
+
+    def test_running_image_hash_and_pid_reuse_guard(self):
+        me = os.getpid()
+        exe = os.readlink(f"/proc/{me}/exe")
+        self.assertEqual(len(self.al.sha256_running_image(me, exe) or ""), 64)
+        # The link no longer points where the scan said: do not hash it.
+        self.assertIsNone(self.al.sha256_running_image(me, "/not/the/program"))
+        self.assertIsNone(self.al.sha256_running_image(2 ** 22 + 12345, exe))
+
+    # -- the file --------------------------------------------------------
+    def test_missing_allowlist_is_empty_but_bad_ones_are_refused(self):
+        self.assertEqual(self.al.load_allowlist(self.list_path), {})
+        with open(self.list_path, "w") as fh:
+            fh.write("{not json")
+        with self.assertRaises(ValueError):
+            self.al.load_allowlist(self.list_path)
+        with open(self.list_path, "w") as fh:
+            fh.write('{"allowlist_version": 99, "entries": {}}')
+        with self.assertRaises(ValueError):
+            self.al.load_allowlist(self.list_path)
+
+    def test_add_file_round_trip_and_junk_entries_dropped(self):
+        f = self.make_file("tool", b"trusted build")
+        digest = self.al.add_file(f, self.list_path, "my tool")
+        loaded = self.al.load_allowlist(self.list_path)
+        self.assertEqual(loaded[digest]["note"], "my tool")
+        self.assertEqual(loaded[digest]["path"], f)
+        data = {"allowlist_version": 1,
+                "entries": {digest: {"note": "ok"}, "short": {}, "f" * 64: "not-a-dict"}}
+        with open(self.list_path, "w") as fh:
+            import json as _json
+            _json.dump(data, fh)
+        self.assertEqual(list(self.al.load_allowlist(self.list_path)), [digest])
+
+    def test_add_file_will_not_record_something_it_cannot_hash(self):
+        with self.assertRaises(OSError):
+            self.al.add_file(os.path.join(self.dir, "missing"), self.list_path)
+        self.assertFalse(os.path.exists(self.list_path))
+
+    # -- applying it -----------------------------------------------------
+    def test_matching_binary_is_lowered_to_info_but_keeps_its_identity(self):
+        path = self.make_file("suid-tool", b"known good")
+        digest = self.al.add_file(path, self.list_path, "vendor tool")
+        finding = self.suid_finding(path)
+        out, lowered = self.al.apply_allowlist([finding], self.al.load_allowlist(self.list_path))
+        self.assertEqual(lowered, 1)
+        self.assertEqual(out[0].severity, Severity.INFO)
+        self.assertEqual(out[0].fingerprint(), finding.fingerprint())  # baselines still match
+        self.assertEqual(out[0].evidence["sha256"], digest)
+        self.assertEqual(out[0].evidence["allowlisted"]["original_severity"], "HIGH")
+        self.assertIn("vendor tool", out[0].detail)
+        self.assertEqual(finding.severity, Severity.HIGH)  # the input is not mutated
+
+    def test_changed_binary_no_longer_matches(self):
+        path = self.make_file("suid-tool", b"known good")
+        self.al.add_file(path, self.list_path)
+        self.make_file("suid-tool", b"replaced by malware")  # same path, new content
+        out, lowered = self.al.apply_allowlist(
+            [self.suid_finding(path)], self.al.load_allowlist(self.list_path)
+        )
+        self.assertEqual(lowered, 0)
+        self.assertEqual(out[0].severity, Severity.HIGH)
+        self.assertNotIn("allowlisted", out[0].evidence)
+        self.assertIn("sha256", out[0].evidence)  # still annotated for lookup
+
+    def test_findings_without_a_file_are_untouched(self):
+        f = Finding("network", "Listening port 22/tcp", Severity.LOW, "d", {"owner": "sshd"})
+        out, lowered = self.al.apply_allowlist([f], {"a" * 64: {}})
+        self.assertEqual((out, lowered), ([f], 0))
+
+    def test_info_findings_are_annotated_but_not_counted_as_lowered(self):
+        path = self.make_file("known", b"x")
+        self.al.add_file(path, self.list_path)
+        out, lowered = self.al.apply_allowlist(
+            [self.suid_finding(path, Severity.INFO)], self.al.load_allowlist(self.list_path)
+        )
+        self.assertEqual(lowered, 0)
+        self.assertIn("sha256", out[0].evidence)
+
+    def test_preloaded_library_findings_are_matched_by_library_hash(self):
+        lib = self.make_file("libfaketime.so", b"\x7fELF fake")
+        self.al.add_file(lib, self.list_path)
+        f = Finding("ld-preload", "Global injection", Severity.MEDIUM, "d",
+                    {"path": "/etc/ld.so.preload", "library": lib})
+        out, lowered = self.al.apply_allowlist([f], self.al.load_allowlist(self.list_path))
+        self.assertEqual((lowered, out[0].severity), (1, Severity.INFO))
+
+    def test_running_process_is_matched_by_its_running_image_never_its_path(self):
+        planted = self.make_file("planted", b"allowlisted content at the path")
+        self.al.add_file(planted, self.list_path)
+        allow = self.al.load_allowlist(self.list_path)
+        proc = Finding("suspicious-process", "Suspicious process: evil", Severity.HIGH, "d",
+                       {"pid": 4242, "exe": planted, "exe_deleted": True})
+        # The running image is something else entirely.
+        with mock.patch.object(self.al, "sha256_running_image", return_value="b" * 64), \
+             mock.patch.object(self.al, "sha256_file",
+                               side_effect=AssertionError("must not hash the path")):
+            out, lowered = self.al.apply_allowlist([proc], allow)
+        self.assertEqual((lowered, out[0].severity), (0, Severity.HIGH))
+        self.assertEqual(out[0].evidence["sha256"], "b" * 64)
+        # And with no readable image there is no hash and no downgrade at all.
+        with mock.patch.object(self.al, "sha256_running_image", return_value=None):
+            out, lowered = self.al.apply_allowlist([proc], allow)
+        self.assertEqual((lowered, out[0].severity), (0, Severity.HIGH))
+        self.assertNotIn("sha256", out[0].evidence)
+
+    # -- engine and CLI --------------------------------------------------
+    def test_engine_applies_the_allowlist_and_counts_it(self):
+        path = self.make_file("t", b"engine")
+        self.al.add_file(path, self.list_path)
+        detectors_ = {"fake": lambda: [self.suid_finding(path)]}
+        with mock.patch.object(engine, "ALL_DETECTORS", detectors_):
+            plain = engine.run_scan(["fake"])
+            allowed = engine.run_scan(["fake"], allowlist=self.al.load_allowlist(self.list_path))
+        self.assertEqual((plain.allowlisted, plain.findings[0].severity), (0, Severity.HIGH))
+        self.assertEqual((allowed.allowlisted, allowed.findings[0].severity), (1, Severity.INFO))
+        self.assertEqual(allowed.to_dict()["allowlisted"], 1)
+
+    def run_cli(self, *argv):
+        import contextlib
+        import io
+        from sysguard import cli
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_allow_records_the_hash(self):
+        f = self.make_file("tool", b"cli build")
+        code, out, _ = self.run_cli("--allow", f, "--note", "mine", "--allowlist", self.list_path)
+        self.assertEqual(code, 0)
+        digest = self.al.sha256_file(f)
+        self.assertIn(digest, out)
+        self.assertEqual(self.al.load_allowlist(self.list_path)[digest]["note"], "mine")
+
+    def test_cli_rejects_unhashable_file_and_missing_or_corrupt_allowlists(self):
+        code, _, err = self.run_cli("--allow", os.path.join(self.dir, "missing"),
+                                    "--allowlist", self.list_path)
+        self.assertEqual(code, 1)
+        self.assertIn("Could not allowlist", err)
+        # An explicitly named allowlist that does not exist is an error, not "empty".
+        code, _, err = self.run_cli("--allowlist", self.list_path, "-d", "privilege-path")
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", err)
+        with open(self.list_path, "w") as fh:
+            fh.write("garbage")
+        code, _, err = self.run_cli("--allowlist", self.list_path, "-d", "privilege-path")
+        self.assertEqual(code, 1)
+        self.assertIn("Could not read allowlist", err)
+
+    def test_cli_no_allowlist_ignores_a_corrupt_file(self):
+        with open(self.list_path, "w") as fh:
+            fh.write("garbage")
+        code, _, _ = self.run_cli("--allowlist", self.list_path, "--no-allowlist",
+                                  "-d", "privilege-path")
+        self.assertIn(code, (0, 2))
+
+
 class GuiHelperTests(unittest.TestCase):
     """The GUI's row-normalisation helpers (no Tk display required)."""
 
