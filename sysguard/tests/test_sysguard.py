@@ -872,6 +872,72 @@ class AllowlistTests(unittest.TestCase):
         self.assertIn(code, (0, 2))
 
 
+class LauncherTests(unittest.TestCase):
+    """The packaged .desktop launcher and its install script."""
+
+    ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    DESKTOP = os.path.join(ROOT, "packaging", "sysguard.desktop")
+    SCRIPT = os.path.join(ROOT, "packaging", "install-launcher.sh")
+
+    def setUp(self):
+        if not (os.path.isfile(self.DESKTOP) and os.path.isfile(self.SCRIPT)):
+            self.skipTest("packaging files are not part of this install")
+
+    def read_entry(self, path):
+        entries = {}
+        lines = open(path).read().splitlines()
+        self.assertEqual(lines[0], "[Desktop Entry]")
+        for line in lines[1:]:
+            if line.strip() and not line.startswith("#"):
+                key, _, value = line.partition("=")
+                self.assertNotIn(key, entries, f"duplicate key {key}")
+                entries[key] = value
+        return entries
+
+    def test_desktop_entry_is_well_formed(self):
+        e = self.read_entry(self.DESKTOP)
+        self.assertEqual(e["Type"], "Application")
+        self.assertTrue(e["Name"] and e["Exec"])
+        self.assertEqual(e["Exec"], "sysguard-gui")  # the console script pip installs
+        self.assertEqual(e["Terminal"], "false")
+        self.assertTrue(e["Categories"].endswith(";"))
+        self.assertIn("Security", e["Categories"].split(";"))
+
+    def run_script(self, xdg, *args):
+        import subprocess
+        return subprocess.run(
+            ["sh", self.SCRIPT, *args], capture_output=True, text=True,
+            env=dict(os.environ, XDG_DATA_HOME=xdg),
+        )
+
+    def test_install_writes_a_working_exec_line_and_uninstall_removes_it(self):
+        with tempfile.TemporaryDirectory() as xdg:
+            done = self.run_script(xdg)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            dest = os.path.join(xdg, "applications", "sysguard.desktop")
+            exec_line = self.read_entry(dest)["Exec"]
+            # Either the installed console script, or this source tree run by python3.
+            self.assertTrue(
+                exec_line.endswith("sysguard-gui")
+                or (f"PYTHONPATH={self.ROOT}" in exec_line and exec_line.endswith("-m sysguard --gui")),
+                exec_line,
+            )
+            self.assertEqual(self.read_entry(dest)["Name"], "sysguard")  # rest of template kept
+            gone = self.run_script(xdg, "--uninstall")
+            self.assertEqual(gone.returncode, 0)
+            self.assertFalse(os.path.exists(dest))
+
+    def test_unknown_argument_is_rejected_without_writing_anything(self):
+        with tempfile.TemporaryDirectory() as xdg:
+            done = self.run_script(xdg, "--bogus")
+            self.assertEqual(done.returncode, 2)
+            self.assertFalse(os.path.exists(os.path.join(xdg, "applications")))
+
+
+_HAS_TK = __import__("importlib.util").util.find_spec("_tkinter") is not None
+
+
+@unittest.skipUnless(_HAS_TK, "this Python was built without Tk")
 class GuiHelperTests(unittest.TestCase):
     """The GUI's row-normalisation helpers (no Tk display required)."""
 
