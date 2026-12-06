@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
 import sys
 
+from . import allowlist as _allowlist
 from . import baseline as _baseline
+from .allowlist import DEFAULT_ALLOWLIST_PATH
 from .baseline import DEFAULT_BASELINE_PATH, DiffResult, diff_findings
 from .detectors import ALL_DETECTORS
 from .engine import ScanResult, run_scan
@@ -64,6 +67,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run a scan and report what changed versus this baseline file "
              "(new / resolved / severity-changed findings).",
     )
+
+    a = p.add_argument_group("hash allowlist")
+    a.add_argument(
+        "--allow", metavar="FILE",
+        help="Record FILE's SHA-256 as trusted, then exit. Findings about a file "
+             "with that exact content are lowered to INFO (never hidden).",
+    )
+    a.add_argument("--note", default="", help="Why you trust it (stored with --allow).")
+    a.add_argument(
+        "--allowlist", metavar="FILE",
+        help=f"Allowlist file to read/write (default: {DEFAULT_ALLOWLIST_PATH}).",
+    )
+    a.add_argument(
+        "--no-allowlist", action="store_true",
+        help="Ignore the allowlist, to see every finding at full severity.",
+    )
     return p
 
 
@@ -76,9 +95,34 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {name}")
         return 0
 
+    allow_path = args.allowlist or DEFAULT_ALLOWLIST_PATH
+
+    if args.allow is not None:
+        try:
+            digest = _allowlist.add_file(args.allow, allow_path, args.note)
+        except (OSError, ValueError) as exc:
+            print(f"Could not allowlist {args.allow}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Allowlisted {args.allow}")
+        print(f"  sha256 {digest}")
+        print(f"  recorded in {allow_path}")
+        return 0
+
+    allow = {}
+    if not args.no_allowlist:
+        if args.allowlist and not os.path.exists(args.allowlist):
+            print(f"Allowlist {args.allowlist} does not exist "
+                  "(create it with --allow FILE).", file=sys.stderr)
+            return 1
+        try:
+            allow = _allowlist.load_allowlist(allow_path)
+        except (OSError, ValueError) as exc:
+            print(f"Could not read allowlist {allow_path}: {exc}", file=sys.stderr)
+            return 1
+
     use_color = sys.stdout.isatty() and not args.no_color
     min_sev = Severity[args.min_severity]
-    result = run_scan(args.detector)
+    result = run_scan(args.detector, allowlist=allow)
 
     # --- save-baseline mode -------------------------------------------------
     if args.save_baseline is not None:
@@ -137,6 +181,8 @@ def _print_scan(result: ScanResult, findings, use_color: bool) -> None:
         print("        owned by other users are invisible. Re-run with sudo for")
         print("        full coverage.")
     print(f"  Scanned in {result.duration:.2f}s — {len(result.findings)} finding(s)")
+    if result.allowlisted:
+        print(f"  {result.allowlisted} finding(s) lowered to INFO by your hash allowlist")
     counts = result.counts()
     summary = "  ".join(
         _c(f"{sev}: {counts[sev]}", sev, use_color) for sev in ("HIGH", "MEDIUM", "LOW", "INFO")
@@ -151,6 +197,8 @@ def _print_scan(result: ScanResult, findings, use_color: bool) -> None:
         tag = _c(f"[{f.severity.label}]", f.severity.label, use_color)
         print(f"\n{tag} {f.title}  ({f.category})")
         print(f"    {f.detail}")
+        if f.severity >= Severity.LOW and f.evidence.get("sha256"):
+            print(f"    sha256: {f.evidence['sha256']}")
         if f.remediation:
             print(f"    -> {f.remediation}")
 
