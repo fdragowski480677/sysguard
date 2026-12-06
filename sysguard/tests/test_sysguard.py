@@ -527,6 +527,417 @@ class EngineTests(unittest.TestCase):
         self.assertIsInstance(result.sorted_findings(), list)
 
 
+class KernelModuleTests(unittest.TestCase):
+    """The kernel-module check, driven by fake /proc and /sys trees."""
+
+    def setUp(self):
+        from sysguard import kmods
+        self.kmods = kmods
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.proc_modules = os.path.join(self.root, "proc_modules")
+        self.sys_module = os.path.join(self.root, "sys_module")
+        self.tainted = os.path.join(self.root, "tainted")
+        self.dep = os.path.join(self.root, "modules.dep")
+        os.makedirs(self.sys_module)
+        self.write(self.proc_modules, "")
+        self.write(self.tainted, "0\n")
+        self.write(self.dep, "")
+        self.boot = os.path.join(self.root, "boot_modules")
+        patches = [
+            mock.patch.object(kmods, "PROC_MODULES", self.proc_modules),
+            mock.patch.object(kmods, "SYS_MODULE_DIR", self.sys_module),
+            mock.patch.object(kmods, "PROC_TAINTED", self.tainted),
+            mock.patch.object(kmods, "modules_dep_path", lambda: self.dep),
+            mock.patch.object(kmods, "BOOT_MODULE_FILES", (self.boot,)),
+            mock.patch.object(kmods, "BOOT_MODULE_GLOBS", ()),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as fh:
+            fh.write(text)
+
+    def add_sysfs(self, name, loadable=True):
+        d = os.path.join(self.sys_module, name)
+        os.makedirs(d, exist_ok=True)
+        if loadable:
+            self.write(os.path.join(d, "initstate"), "live\n")
+
+    def run_check(self):
+        return self.kmods.detect_kernel_modules()
+
+    def titles(self, findings):
+        return [f.title for f in findings]
+
+    def test_healthy_system_has_no_findings(self):
+        self.write(self.proc_modules, "kvm 1007616 0 - Live 0x0\next4 999 1 - Live 0x0\n")
+        self.write(self.dep, "kernel/arch/x86/kvm/kvm.ko.zst:\nkernel/fs/ext4/ext4.ko.xz:\n")
+        self.add_sysfs("kvm")
+        self.add_sysfs("ext4")
+        self.assertEqual(self.run_check(), [])
+
+    def test_parse_proc_modules_reads_taint_flags(self):
+        self.write(
+            self.proc_modules,
+            "plain 16 0 - Live 0x0\nnvidia 99 3 nvidia_uvm, Live 0x0 (PO)\n"
+            "my-mod 1 0 - Live 0x0 (OE)\n",
+        )
+        mods = self.kmods.read_proc_modules()
+        self.assertEqual(mods["plain"], "")
+        self.assertEqual(mods["nvidia"], "PO")
+        self.assertEqual(mods["my_mod"], "OE")  # '-' normalised to '_'
+
+    def test_module_hidden_from_proc_but_in_sysfs_is_high(self):
+        self.write(self.proc_modules, "kvm 1 0 - Live 0x0\n")
+        self.add_sysfs("kvm")
+        self.add_sysfs("sneaky")  # in sysfs, not in /proc/modules
+        found = [f for f in self.run_check() if "Hidden" in f.title]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].severity, Severity.HIGH)
+        self.assertEqual(found[0].evidence["module"], "sneaky")
+
+    def test_builtin_code_without_initstate_is_not_hidden(self):
+        self.add_sysfs("printk", loadable=False)  # built-in: no initstate file
+        self.assertEqual([f for f in self.run_check() if "Hidden" in f.title], [])
+
+    def test_module_loaded_during_the_check_is_not_reported_hidden(self):
+        # Not in the first listing, in sysfs, and present when re-listed:
+        # it was loaded mid-scan, not hidden.
+        self.add_sysfs("latecomer")
+        first_listing = {}  # taken before the module appeared
+        with mock.patch.object(
+            self.kmods, "read_proc_modules", lambda: {"latecomer": ""}  # the re-list
+        ):
+            found = self.kmods._hidden_modules(first_listing)
+        self.assertEqual(found, [])
+        # ...whereas a module that never shows up in either listing is hidden.
+        with mock.patch.object(self.kmods, "read_proc_modules", lambda: {}):
+            self.assertEqual(self.kmods._hidden_modules(first_listing), ["latecomer"])
+
+    def test_module_outside_installed_tree_is_medium(self):
+        self.write(self.proc_modules, "kvm 1 0 - Live 0x0\nrootkit 1 0 - Live 0x0\n")
+        self.write(self.dep, "kernel/arch/x86/kvm/kvm.ko:\n")
+        found = [f for f in self.run_check() if "outside the installed tree" in f.title]
+        self.assertEqual([f.evidence["module"] for f in found], ["rootkit"])
+        self.assertEqual(found[0].severity, Severity.MEDIUM)
+
+    def test_foreign_check_is_skipped_without_modules_dep(self):
+        os.remove(self.dep)  # stock WSL kernels have no installed tree
+        self.write(self.proc_modules, "whatever 1 0 - Live 0x0\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_modules_dep_names_ignore_compression_and_dashes(self):
+        self.write(self.dep, "updates/dkms/my-driver.ko.zst:\nkernel/x/y.ko.gz: z.ko\n")
+        self.assertEqual(self.kmods.read_modules_dep(), {"my_driver", "y"})
+
+    def test_unsigned_out_of_tree_module_is_low_and_forced_is_medium(self):
+        self.write(
+            self.proc_modules,
+            "vendor 1 0 - Live 0x0 (OE)\nforced 1 0 - Live 0x0 (F)\n",
+        )
+        self.write(self.dep, "a/vendor.ko:\nb/forced.ko:\n")
+        by_name = {f.evidence["module"]: f for f in self.run_check() if "Flagged" in f.title}
+        self.assertEqual(by_name["vendor"].severity, Severity.LOW)
+        self.assertEqual(by_name["forced"].severity, Severity.MEDIUM)
+
+    def test_kernel_taint_severity_depends_on_the_bit(self):
+        self.write(self.tainted, str(1 << 12))  # out-of-tree module loaded
+        f = [x for x in self.run_check() if x.title == "Kernel is tainted"][0]
+        self.assertEqual(f.severity, Severity.LOW)
+        self.write(self.tainted, str(1 << 9))  # a kernel warning: not about trust
+        f = [x for x in self.run_check() if x.title == "Kernel is tainted"][0]
+        self.assertEqual(f.severity, Severity.INFO)
+
+    def test_boot_module_list_ignores_comments_and_flags_foreign_names(self):
+        self.write(self.dep, "kernel/a/loop.ko:\n")
+        self.write(self.boot, "# a comment\nloop\nevil_mod\n")
+        found = [f for f in self.run_check() if f.title.startswith("Modules loaded at boot")]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].evidence["modules"], ["loop", "evil_mod"])
+        self.assertEqual(found[0].evidence["not_installed"], ["evil_mod"])
+        self.assertEqual(found[0].severity, Severity.MEDIUM)
+
+    def test_boot_module_file_with_only_comments_is_silent(self):
+        self.write(self.boot, "# nothing here\n\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_identities_name_the_module_and_are_stable(self):
+        self.write(self.proc_modules, "a 1 0 - Live 0x0 (O)\nb 1 0 - Live 0x0 (O)\n")
+        self.write(self.dep, "x/a.ko:\nx/b.ko:\n")
+        first = {f.fingerprint() for f in self.run_check()}
+        second = {f.fingerprint() for f in self.run_check()}
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)  # one per module, not one shared identity
+
+    def test_registered_with_the_engine(self):
+        self.assertIn("kernel-module", detectors.ALL_DETECTORS)
+
+
+class AllowlistTests(unittest.TestCase):
+    def setUp(self):
+        from sysguard import allowlist
+        self.al = allowlist
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.list_path = os.path.join(self.dir, "allow.json")
+
+    def make_file(self, name, content=b"payload"):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        return path
+
+    def suid_finding(self, path, severity=Severity.HIGH):
+        return Finding("privilege", f"SUID {path}", severity, "detail",
+                       {"path": path}, key=f"privilege|suid|{path}")
+
+    # -- hashing ---------------------------------------------------------
+    def test_sha256_file_hashes_content_not_name(self):
+        a = self.make_file("a", b"same")
+        b = self.make_file("b", b"same")
+        c = self.make_file("c", b"different")
+        self.assertEqual(self.al.sha256_file(a), self.al.sha256_file(b))
+        self.assertNotEqual(self.al.sha256_file(a), self.al.sha256_file(c))
+        self.assertEqual(len(self.al.sha256_file(a)), 64)
+
+    def test_sha256_file_refuses_directories_and_missing_files(self):
+        self.assertIsNone(self.al.sha256_file(self.dir))
+        self.assertIsNone(self.al.sha256_file(os.path.join(self.dir, "nope")))
+
+    def test_sha256_file_refuses_oversized_files(self):
+        path = self.make_file("big", b"x" * 100)
+        with mock.patch.object(self.al, "MAX_HASH_BYTES", 10):
+            self.assertIsNone(self.al.sha256_file(path))
+
+    def test_running_image_hash_and_pid_reuse_guard(self):
+        me = os.getpid()
+        exe = os.readlink(f"/proc/{me}/exe")
+        self.assertEqual(len(self.al.sha256_running_image(me, exe) or ""), 64)
+        # The link no longer points where the scan said: do not hash it.
+        self.assertIsNone(self.al.sha256_running_image(me, "/not/the/program"))
+        self.assertIsNone(self.al.sha256_running_image(2 ** 22 + 12345, exe))
+
+    # -- the file --------------------------------------------------------
+    def test_missing_allowlist_is_empty_but_bad_ones_are_refused(self):
+        self.assertEqual(self.al.load_allowlist(self.list_path), {})
+        with open(self.list_path, "w") as fh:
+            fh.write("{not json")
+        with self.assertRaises(ValueError):
+            self.al.load_allowlist(self.list_path)
+        with open(self.list_path, "w") as fh:
+            fh.write('{"allowlist_version": 99, "entries": {}}')
+        with self.assertRaises(ValueError):
+            self.al.load_allowlist(self.list_path)
+
+    def test_add_file_round_trip_and_junk_entries_dropped(self):
+        f = self.make_file("tool", b"trusted build")
+        digest = self.al.add_file(f, self.list_path, "my tool")
+        loaded = self.al.load_allowlist(self.list_path)
+        self.assertEqual(loaded[digest]["note"], "my tool")
+        self.assertEqual(loaded[digest]["path"], f)
+        data = {"allowlist_version": 1,
+                "entries": {digest: {"note": "ok"}, "short": {}, "f" * 64: "not-a-dict"}}
+        with open(self.list_path, "w") as fh:
+            import json as _json
+            _json.dump(data, fh)
+        self.assertEqual(list(self.al.load_allowlist(self.list_path)), [digest])
+
+    def test_add_file_will_not_record_something_it_cannot_hash(self):
+        with self.assertRaises(OSError):
+            self.al.add_file(os.path.join(self.dir, "missing"), self.list_path)
+        self.assertFalse(os.path.exists(self.list_path))
+
+    # -- applying it -----------------------------------------------------
+    def test_matching_binary_is_lowered_to_info_but_keeps_its_identity(self):
+        path = self.make_file("suid-tool", b"known good")
+        digest = self.al.add_file(path, self.list_path, "vendor tool")
+        finding = self.suid_finding(path)
+        out, lowered = self.al.apply_allowlist([finding], self.al.load_allowlist(self.list_path))
+        self.assertEqual(lowered, 1)
+        self.assertEqual(out[0].severity, Severity.INFO)
+        self.assertEqual(out[0].fingerprint(), finding.fingerprint())  # baselines still match
+        self.assertEqual(out[0].evidence["sha256"], digest)
+        self.assertEqual(out[0].evidence["allowlisted"]["original_severity"], "HIGH")
+        self.assertIn("vendor tool", out[0].detail)
+        self.assertEqual(finding.severity, Severity.HIGH)  # the input is not mutated
+
+    def test_changed_binary_no_longer_matches(self):
+        path = self.make_file("suid-tool", b"known good")
+        self.al.add_file(path, self.list_path)
+        self.make_file("suid-tool", b"replaced by malware")  # same path, new content
+        out, lowered = self.al.apply_allowlist(
+            [self.suid_finding(path)], self.al.load_allowlist(self.list_path)
+        )
+        self.assertEqual(lowered, 0)
+        self.assertEqual(out[0].severity, Severity.HIGH)
+        self.assertNotIn("allowlisted", out[0].evidence)
+        self.assertIn("sha256", out[0].evidence)  # still annotated for lookup
+
+    def test_findings_without_a_file_are_untouched(self):
+        f = Finding("network", "Listening port 22/tcp", Severity.LOW, "d", {"owner": "sshd"})
+        out, lowered = self.al.apply_allowlist([f], {"a" * 64: {}})
+        self.assertEqual((out, lowered), ([f], 0))
+
+    def test_info_findings_are_annotated_but_not_counted_as_lowered(self):
+        path = self.make_file("known", b"x")
+        self.al.add_file(path, self.list_path)
+        out, lowered = self.al.apply_allowlist(
+            [self.suid_finding(path, Severity.INFO)], self.al.load_allowlist(self.list_path)
+        )
+        self.assertEqual(lowered, 0)
+        self.assertIn("sha256", out[0].evidence)
+
+    def test_preloaded_library_findings_are_matched_by_library_hash(self):
+        lib = self.make_file("libfaketime.so", b"\x7fELF fake")
+        self.al.add_file(lib, self.list_path)
+        f = Finding("ld-preload", "Global injection", Severity.MEDIUM, "d",
+                    {"path": "/etc/ld.so.preload", "library": lib})
+        out, lowered = self.al.apply_allowlist([f], self.al.load_allowlist(self.list_path))
+        self.assertEqual((lowered, out[0].severity), (1, Severity.INFO))
+
+    def test_running_process_is_matched_by_its_running_image_never_its_path(self):
+        planted = self.make_file("planted", b"allowlisted content at the path")
+        self.al.add_file(planted, self.list_path)
+        allow = self.al.load_allowlist(self.list_path)
+        proc = Finding("suspicious-process", "Suspicious process: evil", Severity.HIGH, "d",
+                       {"pid": 4242, "exe": planted, "exe_deleted": True})
+        # The running image is something else entirely.
+        with mock.patch.object(self.al, "sha256_running_image", return_value="b" * 64), \
+             mock.patch.object(self.al, "sha256_file",
+                               side_effect=AssertionError("must not hash the path")):
+            out, lowered = self.al.apply_allowlist([proc], allow)
+        self.assertEqual((lowered, out[0].severity), (0, Severity.HIGH))
+        self.assertEqual(out[0].evidence["sha256"], "b" * 64)
+        # And with no readable image there is no hash and no downgrade at all.
+        with mock.patch.object(self.al, "sha256_running_image", return_value=None):
+            out, lowered = self.al.apply_allowlist([proc], allow)
+        self.assertEqual((lowered, out[0].severity), (0, Severity.HIGH))
+        self.assertNotIn("sha256", out[0].evidence)
+
+    # -- engine and CLI --------------------------------------------------
+    def test_engine_applies_the_allowlist_and_counts_it(self):
+        path = self.make_file("t", b"engine")
+        self.al.add_file(path, self.list_path)
+        detectors_ = {"fake": lambda: [self.suid_finding(path)]}
+        with mock.patch.object(engine, "ALL_DETECTORS", detectors_):
+            plain = engine.run_scan(["fake"])
+            allowed = engine.run_scan(["fake"], allowlist=self.al.load_allowlist(self.list_path))
+        self.assertEqual((plain.allowlisted, plain.findings[0].severity), (0, Severity.HIGH))
+        self.assertEqual((allowed.allowlisted, allowed.findings[0].severity), (1, Severity.INFO))
+        self.assertEqual(allowed.to_dict()["allowlisted"], 1)
+
+    def run_cli(self, *argv):
+        import contextlib
+        import io
+        from sysguard import cli
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_allow_records_the_hash(self):
+        f = self.make_file("tool", b"cli build")
+        code, out, _ = self.run_cli("--allow", f, "--note", "mine", "--allowlist", self.list_path)
+        self.assertEqual(code, 0)
+        digest = self.al.sha256_file(f)
+        self.assertIn(digest, out)
+        self.assertEqual(self.al.load_allowlist(self.list_path)[digest]["note"], "mine")
+
+    def test_cli_rejects_unhashable_file_and_missing_or_corrupt_allowlists(self):
+        code, _, err = self.run_cli("--allow", os.path.join(self.dir, "missing"),
+                                    "--allowlist", self.list_path)
+        self.assertEqual(code, 1)
+        self.assertIn("Could not allowlist", err)
+        # An explicitly named allowlist that does not exist is an error, not "empty".
+        code, _, err = self.run_cli("--allowlist", self.list_path, "-d", "privilege-path")
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", err)
+        with open(self.list_path, "w") as fh:
+            fh.write("garbage")
+        code, _, err = self.run_cli("--allowlist", self.list_path, "-d", "privilege-path")
+        self.assertEqual(code, 1)
+        self.assertIn("Could not read allowlist", err)
+
+    def test_cli_no_allowlist_ignores_a_corrupt_file(self):
+        with open(self.list_path, "w") as fh:
+            fh.write("garbage")
+        code, _, _ = self.run_cli("--allowlist", self.list_path, "--no-allowlist",
+                                  "-d", "privilege-path")
+        self.assertIn(code, (0, 2))
+
+
+class LauncherTests(unittest.TestCase):
+    """The packaged .desktop launcher and its install script."""
+
+    ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    DESKTOP = os.path.join(ROOT, "packaging", "sysguard.desktop")
+    SCRIPT = os.path.join(ROOT, "packaging", "install-launcher.sh")
+
+    def setUp(self):
+        if not (os.path.isfile(self.DESKTOP) and os.path.isfile(self.SCRIPT)):
+            self.skipTest("packaging files are not part of this install")
+
+    def read_entry(self, path):
+        entries = {}
+        lines = open(path).read().splitlines()
+        self.assertEqual(lines[0], "[Desktop Entry]")
+        for line in lines[1:]:
+            if line.strip() and not line.startswith("#"):
+                key, _, value = line.partition("=")
+                self.assertNotIn(key, entries, f"duplicate key {key}")
+                entries[key] = value
+        return entries
+
+    def test_desktop_entry_is_well_formed(self):
+        e = self.read_entry(self.DESKTOP)
+        self.assertEqual(e["Type"], "Application")
+        self.assertTrue(e["Name"] and e["Exec"])
+        self.assertEqual(e["Exec"], "sysguard-gui")  # the console script pip installs
+        self.assertEqual(e["Terminal"], "false")
+        self.assertTrue(e["Categories"].endswith(";"))
+        self.assertIn("Security", e["Categories"].split(";"))
+
+    def run_script(self, xdg, *args):
+        import subprocess
+        return subprocess.run(
+            ["sh", self.SCRIPT, *args], capture_output=True, text=True,
+            env=dict(os.environ, XDG_DATA_HOME=xdg),
+        )
+
+    def test_install_writes_a_working_exec_line_and_uninstall_removes_it(self):
+        with tempfile.TemporaryDirectory() as xdg:
+            done = self.run_script(xdg)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            dest = os.path.join(xdg, "applications", "sysguard.desktop")
+            exec_line = self.read_entry(dest)["Exec"]
+            # Either the installed console script, or this source tree run by python3.
+            self.assertTrue(
+                exec_line.endswith("sysguard-gui")
+                or (f"PYTHONPATH={self.ROOT}" in exec_line and exec_line.endswith("-m sysguard --gui")),
+                exec_line,
+            )
+            self.assertEqual(self.read_entry(dest)["Name"], "sysguard")  # rest of template kept
+            gone = self.run_script(xdg, "--uninstall")
+            self.assertEqual(gone.returncode, 0)
+            self.assertFalse(os.path.exists(dest))
+
+    def test_unknown_argument_is_rejected_without_writing_anything(self):
+        with tempfile.TemporaryDirectory() as xdg:
+            done = self.run_script(xdg, "--bogus")
+            self.assertEqual(done.returncode, 2)
+            self.assertFalse(os.path.exists(os.path.join(xdg, "applications")))
+
+
+_HAS_TK = __import__("importlib.util").util.find_spec("_tkinter") is not None
+
+
+@unittest.skipUnless(_HAS_TK, "this Python was built without Tk")
 class GuiHelperTests(unittest.TestCase):
     """The GUI's row-normalisation helpers (no Tk display required)."""
 

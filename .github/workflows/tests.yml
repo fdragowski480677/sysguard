@@ -1,0 +1,55 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    # Pinned rather than ubuntu-latest: python-versions has no 3.9 build for the
+    # newest image, and the declared minimum must actually be tested.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 is the declared minimum (requires-python); 3.13 is the newest.
+        python-version: ["3.9", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Byte-compile
+        run: python -m compileall -q sysguard
+
+      - name: Unit tests
+        run: python -m unittest discover -s sysguard/tests -v
+
+      - name: CLI smoke test
+        # sysguard exits 2 when it finds something MEDIUM or worse; on a CI
+        # runner that is not a failure of the tool, so only crashes and
+        # malformed output are caught here.
+        run: |
+          python -m sysguard --list
+          python -m sysguard --json | python -c "import sys, json; json.load(sys.stdin)"
+          python -m sysguard --save-baseline "$RUNNER_TEMP/baseline.json" > /dev/null
+          python -m sysguard --baseline "$RUNNER_TEMP/baseline.json" --json \
+            | python -c "import sys, json; json.load(sys.stdin)"
+          cp "$(command -v python)" "$RUNNER_TEMP/trusted-tool"
+          python -m sysguard --allow "$RUNNER_TEMP/trusted-tool" --note ci \
+            --allowlist "$RUNNER_TEMP/allow.json"
+          python -m sysguard --allowlist "$RUNNER_TEMP/allow.json" --json \
+            | python -c "import sys, json; json.load(sys.stdin)"
+
+      - name: Install as a package
+        run: |
+          python -m pip install .
+          sysguard --list
+          command -v sysguard-gui
