@@ -403,7 +403,9 @@ def detect_persistence() -> list[Finding]:
 # 5. SUID/SGID root binaries in unexpected places
 # ---------------------------------------------------------------------------
 
-# A non-exhaustive allowlist of binaries commonly SUID-root on Linux.
+# A non-exhaustive allowlist of binaries commonly SUID-root on Linux. These are
+# expected ONLY in the OS-managed bin dirs below; the same name elsewhere (under
+# /usr/local, /opt or a temp dir) is treated as a masquerade, not waved through.
 _COMMON_SUID = {
     "sudo", "su", "passwd", "chsh", "chfn", "newgrp", "gpasswd", "mount",
     "umount", "ping", "ping6", "fusermount", "fusermount3", "pkexec",
@@ -411,52 +413,122 @@ _COMMON_SUID = {
     "polkit-agent-helper-1", "crontab", "at", "chrome-sandbox",
 }
 
-_SUID_SEARCH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+# (zone, dirs) scanned shallowly. "os" = where distro-packaged SUID binaries
+# legitimately live; "local" = admin/third-party dirs, which SHADOW the OS dirs
+# on PATH, so a core-system name appearing here is suspicious.
+_SUID_BIN_ZONES = (
+    ("os", ("/usr/bin", "/bin", "/usr/sbin", "/sbin")),
+    ("local", ("/usr/local/bin", "/usr/local/sbin", "/opt")),
+)
+
+# Dirs that should contain NO SUID-root binary at all. These are world-writable
+# or runtime dirs; anything SUID-root here is suspicious whatever it is named,
+# which is exactly how a planted "su"/"bash" backdoor hides. Walked recursively
+# (bounded) because malware drops into subdirectories too.
+_SUID_FORBIDDEN_DIRS = ("/tmp", "/dev/shm", "/var/tmp", "/run")
+_SUID_WALK_BUDGET = 100_000  # cap on files examined, so a huge /tmp can't stall us
+
+
+def _make_suid_finding(path: str, name: str, st, zone: str) -> Finding | None:
+    """Build a finding for one SUID-root file, or None if it is expected."""
+    is_common = name in _COMMON_SUID
+    if zone == "forbidden":
+        severity = Severity.HIGH
+        title = f"SUID-root binary in a temp/world-writable dir: {path}"
+        detail = (
+            f"{path} is SUID and owned by root, yet it sits in a temporary or "
+            "world-writable directory where no legitimate SUID binary belongs. "
+            "Any user can run it as root. This is a classic privilege-escalation "
+            "backdoor — the name is irrelevant."
+        )
+    elif zone == "local" and is_common:
+        severity = Severity.HIGH
+        title = f"SUID-root masquerade of '{name}': {path}"
+        detail = (
+            f"{path} is a SUID-root copy of '{name}', a core system binary that "
+            "normally lives in /usr/bin or /bin. A SUID copy under a PATH directory "
+            "that precedes the system ones can shadow the real binary — a classic "
+            "masquerade / privilege-escalation trick."
+        )
+    elif is_common:
+        return None  # expected OS-managed SUID binary; not reported
+    else:
+        severity = Severity.MEDIUM
+        title = f"Unusual SUID-root binary: {name}"
+        detail = (
+            f"{path} is SUID and owned by root, so it runs with root privileges for "
+            "any user. It is not on the list of binaries commonly SUID on Linux. A "
+            "planted SUID binary is a classic privilege-escalation backdoor."
+        )
+    return Finding(
+        category="privilege",
+        title=title,
+        severity=severity,
+        key=f"privilege|suid|{path}",
+        detail=detail,
+        evidence={"path": path, "mode": oct(st.st_mode), "zone": zone},
+        remediation=(
+            "Verify the package that owns it (dpkg -S / rpm -qf). If nothing owns "
+            "it, treat it as highly suspicious: preserve a copy, then remove the "
+            "SUID bit (chmod u-s) or the file."
+        ),
+    )
 
 
 def detect_suid() -> list[Finding]:
     findings: list[Finding] = []
-    seen = set()
-    for d in _SUID_SEARCH_DIRS:
-        if not os.path.isdir(d):
-            continue
-        try:
-            entries = os.listdir(d)
-        except OSError:
-            continue
-        for name in entries:
-            path = os.path.join(d, name)
+    seen: set[str] = set()
+
+    def consider(path: str, zone: str, dedup: bool = True) -> None:
+        # Dedup by real path matters for the bin dirs (e.g. /bin -> /usr/bin
+        # merges and symlinks); in the recursive temp-dir walk each path is
+        # already unique, so we skip the costly realpath() per file there.
+        if dedup:
             real = os.path.realpath(path)
             if real in seen:
-                continue
+                return
             seen.add(real)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        # lstat, so symlinks (not regular files) are skipped — avoids counting a
+        # link to a system binary as a separate planted one.
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if (st.st_mode & stat.S_ISUID) and st.st_uid == 0:
+            finding = _make_suid_finding(path, os.path.basename(path), st, zone)
+            if finding is not None:
+                findings.append(finding)
+
+    # Shallow scan of the bin dirs (OS first, so canonical binaries are seen
+    # before any same-named copy under /usr/local or /opt).
+    for zone, dirs in _SUID_BIN_ZONES:
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
             try:
-                st = os.lstat(path)
+                entries = os.listdir(d)
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if st.st_mode & stat.S_ISUID and st.st_uid == 0:
-                if name not in _COMMON_SUID:
-                    findings.append(
-                        Finding(
-                            category="privilege",
-                            title=f"Unusual SUID-root binary: {name}",
-                            severity=Severity.MEDIUM,
-                            key=f"privilege|suid|{path}",
-                            detail=(
-                                f"{path} is SUID and owned by root, so it runs with "
-                                "root privileges for any user. It is not on the list "
-                                "of binaries commonly SUID on Linux. A planted SUID "
-                                "binary is a classic privilege-escalation backdoor."
-                            ),
-                            evidence={"path": path, "mode": oct(st.st_mode)},
-                            remediation=(
-                                "Verify the package that owns it (dpkg -S / rpm -qf). "
-                                "If nothing owns it, treat it as highly suspicious."
-                            ),
-                        )
-                    )
+            for name in entries:
+                consider(os.path.join(d, name), zone)
+
+    # Bounded recursive scan of the dirs that should hold no SUID-root binary.
+    budget = _SUID_WALK_BUDGET
+    for d in _SUID_FORBIDDEN_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):  # followlinks=False by default
+            for name in files:
+                consider(os.path.join(root, name), "forbidden", dedup=False)
+                budget -= 1
+                if budget <= 0:
+                    break
+            if budget <= 0:
+                break
+        if budget <= 0:
+            break
     return findings
 
 

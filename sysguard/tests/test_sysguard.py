@@ -19,6 +19,18 @@ from sysguard import baseline, cli, detectors, engine, netinfo, procinfo
 from sysguard.findings import Finding, Severity
 
 
+def _lstat_as_root(real_lstat):
+    """Wrap os.lstat so the inspected files look owned by root (uid 0),
+    letting SUID-root checks fire without needing a real root-owned file."""
+    def fake(path, *a, **k):
+        st = real_lstat(path, *a, **k)
+        return os.stat_result(
+            (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0,
+             st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+        )
+    return fake
+
+
 class FindingTests(unittest.TestCase):
     def test_to_dict_serialises_severity_as_label(self):
         f = Finding("cat", "title", Severity.HIGH, "detail")
@@ -82,11 +94,50 @@ class SuidDetectorTests(unittest.TestCase):
                     )
                 return st
 
-            with mock.patch.object(detectors, "_SUID_SEARCH_DIRS", (d,)), \
+            with mock.patch.object(detectors, "_SUID_BIN_ZONES", (("local", (d,)),)), \
+                 mock.patch.object(detectors, "_SUID_FORBIDDEN_DIRS", ()), \
                  mock.patch("os.lstat", side_effect=fake_lstat):
                 findings = detectors.detect_suid()
             titles = [f.title for f in findings]
             self.assertTrue(any("totally-not-normal-suid" in t for t in titles))
+
+    def test_common_name_in_os_dir_is_not_reported_but_in_temp_is_high(self):
+        # 'su' is expected in an OS dir, but a SUID-root 'su' dropped in a
+        # world-writable dir is a backdoor and must be flagged HIGH.
+        def scan_zone(zone_dirs, forbidden):
+            with mock.patch.object(detectors, "_SUID_BIN_ZONES", zone_dirs), \
+                 mock.patch.object(detectors, "_SUID_FORBIDDEN_DIRS", forbidden), \
+                 mock.patch("os.lstat", side_effect=_lstat_as_root(os.lstat)):
+                return detectors.detect_suid()
+
+        with tempfile.TemporaryDirectory() as osd, tempfile.TemporaryDirectory() as tmp:
+            for d in (osd, tmp):
+                p = os.path.join(d, "su")
+                with open(p, "w") as fh:
+                    fh.write("#!/bin/sh\n")
+                os.chmod(p, 0o4755)
+            # 'su' in an OS dir: expected, not reported.
+            self.assertEqual(scan_zone((("os", (osd,)),), ()), [])
+            # 'su' in a forbidden/temp dir: HIGH.
+            forbidden = scan_zone((), (tmp,))
+            self.assertEqual(len(forbidden), 1)
+            self.assertEqual(forbidden[0].severity, Severity.HIGH)
+            self.assertEqual(forbidden[0].evidence["path"], os.path.join(tmp, "su"))
+
+    def test_common_name_in_local_dir_is_flagged_as_masquerade(self):
+        # 'su' under /usr/local-style dir shadows the real one on PATH -> HIGH.
+        with tempfile.TemporaryDirectory() as local:
+            p = os.path.join(local, "su")
+            with open(p, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(p, 0o4755)
+            with mock.patch.object(detectors, "_SUID_BIN_ZONES", (("local", (local,)),)), \
+                 mock.patch.object(detectors, "_SUID_FORBIDDEN_DIRS", ()), \
+                 mock.patch("os.lstat", side_effect=_lstat_as_root(os.lstat)):
+                findings = detectors.detect_suid()
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].severity, Severity.HIGH)
+            self.assertIn("masquerade", findings[0].title.lower())
 
 
 class WritablePathTests(unittest.TestCase):
@@ -338,7 +389,8 @@ class BaselineIdentityTests(unittest.TestCase):
                 return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0,
                                        st.st_gid, st.st_size, st.st_atime, st.st_mtime,
                                        st.st_ctime))
-            with mock.patch.object(detectors, "_SUID_SEARCH_DIRS", dirs), \
+            with mock.patch.object(detectors, "_SUID_BIN_ZONES", (("local", dirs),)), \
+                 mock.patch.object(detectors, "_SUID_FORBIDDEN_DIRS", ()), \
                  mock.patch("os.lstat", side_effect=as_root):
                 return detectors.detect_suid()
 
