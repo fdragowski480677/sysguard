@@ -20,6 +20,7 @@ import tkinter as tk
 from collections import namedtuple
 from tkinter import filedialog, messagebox, ttk
 
+from . import allowlist as _allowlist
 from . import baseline as _baseline
 from . import procinfo
 from .baseline import DEFAULT_BASELINE_PATH, diff_findings
@@ -172,6 +173,11 @@ class App(ttk.Frame):
         box.columnconfigure(0, weight=1)
         self.detail = tk.Text(box, height=8, wrap="word", state="disabled")
         self.detail.grid(row=0, column=0, sticky="ew")
+        # Details now include remediation, a file hash and an evidence block,
+        # which often run past eight lines.
+        detail_sb = ttk.Scrollbar(box, orient="vertical", command=self.detail.yview)
+        detail_sb.grid(row=0, column=1, sticky="ns")
+        self.detail.configure(yscrollcommand=detail_sb.set)
 
     def _build_statusbar(self) -> None:
         self.status = ttk.Label(self, text="Ready.", relief="sunken", anchor="w")
@@ -209,11 +215,20 @@ class App(ttk.Frame):
         self.progress.configure(value=0, maximum=len(ALL_DETECTORS))
         self._set_status(status_msg)
 
+        # Same default allowlist as the CLI, so both show the same severities.
+        try:
+            allow = _allowlist.load_allowlist(_allowlist.DEFAULT_ALLOWLIST_PATH)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(
+                "Allowlist problem", f"{exc}\n\nScanning without the allowlist."
+            )
+            allow = {}
+
         def worker() -> None:
             def progress(name: str, i: int, total: int) -> None:
                 self._queue.put(("progress", (name, i, total)))
             try:
-                result = run_scan(progress=progress)
+                result = run_scan(progress=progress, allowlist=allow)
                 self._queue.put(("done", result))
             except Exception as exc:  # noqa: BLE001
                 self._queue.put(("error", exc))
@@ -265,6 +280,7 @@ class App(ttk.Frame):
             f"Scan done in {result.duration:.2f}s — "
             f"HIGH {counts['HIGH']}, MEDIUM {counts['MEDIUM']}, "
             f"LOW {counts['LOW']}, INFO {counts['INFO']}{root_note}"
+            + (f" — {result.allowlisted} lowered by your allowlist" if result.allowlisted else "")
         )
         if not result.ran_as_root:
             messagebox.showinfo(
