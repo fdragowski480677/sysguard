@@ -80,7 +80,7 @@ lab you control** — don't deploy keystroke capture on anyone else's machine.
 | `suspicious-process` | Processes running from `/tmp`, `/dev/shm`, `/var/tmp`, or whose binary was **deleted** while running | Classic malware tradecraft to hide and resist analysis. |
 | `network` | Listening ports and established outbound connections, attributed to a process | Backdoors listen; spyware **exfiltrates** captured data outward. |
 | `persistence` | User crontab, XDG autostart, systemd **user** services, and suspicious lines in shell startup files | How malware **survives a reboot**. Shell files are scanned for download-and-run and reverse-shell patterns. |
-| `privilege-suid` | Unusual **SUID-root** binaries outside a known-common allowlist | A planted SUID binary is a textbook **privilege-escalation** backdoor. |
+| `privilege-suid` | **SUID-root** binaries that don't belong: unknown names in OS directories, *common* names (`su`, `sudo`, `ping`…) sitting under `/usr/local` or `/opt` (a **PATH masquerade**), and any SUID-root file in `/tmp`, `/dev/shm`, `/var/tmp` or `/run` (searched recursively, bounded) | A planted SUID binary is a textbook **privilege-escalation** backdoor, and a fake `sudo` earlier on your `PATH` is a classic way to hide one. |
 | `privilege-path` | **World-writable** directories on your `PATH` | Anyone could drop a trojan binary you'd then run by name. (WSL Windows mounts are detected and down-ranked — see below.) |
 | `ld-preload` | `/etc/ld.so.preload`, and `LD_PRELOAD`/`LD_AUDIT` in process environments or persisted in profile files | Dynamic-linker hijacking: force-loads attacker code into other programs. Used by userland rootkits and by **library-based keyloggers** that hook libc input functions. Libraries in temp dirs, relative paths, or missing files are escalated to HIGH. |
 
@@ -148,6 +148,8 @@ python3 -m sysguard [options]
       --json            Machine-readable JSON (good for reports / CI).
       --no-color        Disable ANSI colours.
       --list            List available detectors and exit.
+      --save-baseline [FILE]  Scan and save the result as a baseline snapshot.
+      --baseline FILE   Scan and report what changed vs this baseline.
 ```
 
 Examples:
@@ -165,6 +167,47 @@ finding to review. (Handy for scripts and CI.)
 
 ---
 
+## Baseline / diff mode
+
+A finding that **appears between two scans** is a far stronger signal than one
+that was always there. Baseline mode captures a known-good snapshot, then shows
+you only what changed on later scans.
+
+```bash
+# 1. Capture a baseline when you believe the machine is clean.
+#    Default file is ~/.sysguard/baseline.json; pass a path to choose your own.
+python3 -m sysguard --save-baseline
+
+# 2. Later, compare a fresh scan against it.
+python3 -m sysguard --baseline ~/.sysguard/baseline.json
+```
+
+The diff groups changes into:
+
+- **NEW** — findings that appeared since the baseline (the ones to look at first),
+- **CHANGED** — a finding whose severity shifted (e.g. escalated to HIGH),
+- **RESOLVED** — findings in the baseline that are gone now.
+
+Findings are matched by a **stable identity** (the exact program or file involved),
+not by PID — so a process simply restarting with a new PID is *not* reported as
+new, while the same port being taken over by a *different* program **is**.
+
+**Exit code in diff mode:** `2` if anything NEW or newly-escalated is `MEDIUM`+,
+otherwise `0`. That makes it a one-liner for cron or CI:
+
+```bash
+# Nightly check: email the owner only when something new and serious shows up.
+python3 -m sysguard --baseline ~/.sysguard/baseline.json --min-severity MEDIUM \
+  || mail -s "sysguard: new findings on $(hostname)" you@example.com
+```
+
+Baselines are plain JSON (easy to inspect or keep in git). If you scan as root
+once and without root another time, the two see different things; the diff notices
+the privilege mismatch and says so. A baseline written by an older format version
+is refused rather than producing a misleading all-new diff — just save a fresh one.
+
+---
+
 ## GUI usage
 
 `python3 -m sysguard --gui` opens a window where you can:
@@ -172,7 +215,9 @@ finding to review. (Handy for scripts and CI.)
 - run a scan on a background thread (the UI stays responsive),
 - filter by minimum severity,
 - click any finding to see its full detail, evidence and remediation,
-- export the whole report to JSON.
+- **save the current scan as a baseline**, and **diff a fresh scan against a
+  baseline** — changes are shown in a *Change* column (NEW / CHANGED / RESOLVED),
+- export the scan (or the diff) to JSON.
 
 The scan is read-only; the GUI changes nothing on your system.
 
@@ -217,7 +262,8 @@ sysguard/
   (offline hash only — don't upload files),
 - ~~detect LD_PRELOAD / `/etc/ld.so.preload` hijacks~~ ✅ **done** (the
   `ld-preload` detector),
-- watch for changes between scans (a lightweight baseline/diff mode),
+- ~~watch for changes between scans (a lightweight baseline/diff mode)~~ ✅
+  **done** (see [Baseline / diff mode](#baseline--diff-mode)),
 - add a packaged `.desktop` launcher,
 - a kernel-module listing check for simple rootkits.
 

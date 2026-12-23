@@ -13,6 +13,7 @@ Design notes
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import re
 import stat
@@ -20,6 +21,42 @@ import subprocess
 
 from . import netinfo, procinfo
 from .findings import Finding, Severity
+
+# ---------------------------------------------------------------------------
+# Identities, for comparing scans (see baseline.py)
+# ---------------------------------------------------------------------------
+#
+# A finding's identity must be narrow enough that a second threat is never
+# taken for one that was there before, so it names the exact program or file
+# and not just the title shown to the user. It must leave out what changes by
+# itself, such as PIDs and local port numbers.
+
+_INTERPRETER_RE = re.compile(
+    r"^(python|perl|ruby|node|nodejs|deno|bun|php|lua|tclsh|wish|java|mono|dotnet"
+    r"|busybox|pwsh|(ba|da|z|k)?sh)[\d.]*$"
+)
+
+
+def _digest(text: str) -> str:
+    """A short stand-in for text that is long, or that could hold secrets."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _program_id(proc: procinfo.Process) -> str:
+    """Which program a process runs, whatever its PID is.
+
+    That is its executable, and the command line as well where the executable
+    alone says too little: an interpreter can run any script, and without root
+    the executables of other users' processes are not readable.
+    """
+    name = os.path.basename(proc.exe)
+    ident = proc.exe or f"({proc.comm})"
+    if proc.exe_deleted:
+        ident += " (deleted)"
+    if not proc.exe or _INTERPRETER_RE.match(name):
+        ident += f" cmdline:{_digest(proc.cmdline)}"
+    return ident
+
 
 # ---------------------------------------------------------------------------
 # 1. Input-device monitors  (the classic software keylogger technique)
@@ -77,6 +114,7 @@ def detect_input_monitors() -> list[Finding]:
                 category="input-monitor",
                 title=f"Input-device reader: {name}",
                 severity=severity,
+                key=f"input-monitor|{_program_id(proc)}",
                 detail=detail,
                 evidence={
                     "pid": proc.pid,
@@ -117,6 +155,7 @@ def detect_suspicious_processes() -> list[Finding]:
                 category="suspicious-process",
                 title=f"Suspicious process: {name}",
                 severity=Severity.HIGH,
+                key=f"suspicious-process|{_program_id(proc)}",
                 detail=(
                     f"Process '{name}' (PID {proc.pid}) is suspicious because "
                     + "; ".join(reasons)
@@ -155,6 +194,11 @@ def detect_network() -> list[Finding]:
             return f"PID {pid}"
         return f"{proc.comm or proc.exe or 'unknown'} (PID {pid})"
 
+    def owner_id(inode: int) -> str:
+        pid = inode_pid.get(inode)
+        proc = None if pid is None else procinfo.read_process(pid, with_fds=False)
+        return "?" if proc is None else _program_id(proc)
+
     for conn in netinfo.all_connections():
         if conn.state == "LISTEN":
             # Listening on all interfaces is more exposed than loopback-only.
@@ -164,6 +208,10 @@ def detect_network() -> list[Finding]:
                     category="network",
                     title=f"Listening port {conn.local_port}/{conn.proto}",
                     severity=Severity.LOW if exposed else Severity.INFO,
+                    key=(
+                        f"network|listen|{conn.proto}|{conn.local_ip}:{conn.local_port}"
+                        f"|{owner_id(conn.inode)}"
+                    ),
                     detail=(
                         f"{conn.proto} is listening on {conn.local_ip}:{conn.local_port}"
                         + (" (reachable from the network)" if exposed else " (loopback only)")
@@ -187,6 +235,10 @@ def detect_network() -> list[Finding]:
                     category="network",
                     title=f"Outbound connection to {conn.remote_ip}:{conn.remote_port}",
                     severity=Severity.INFO,
+                    key=(
+                        f"network|outbound|{conn.proto}|{conn.remote_ip}:{conn.remote_port}"
+                        f"|{owner_id(conn.inode)}"
+                    ),
                     detail=(
                         f"Established {conn.proto} connection "
                         f"{conn.local_ip}:{conn.local_port} -> "
@@ -247,6 +299,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title="User crontab present",
                     severity=Severity.MEDIUM if hits else Severity.INFO,
+                    key=f"persistence|crontab|{_digest(out.stdout)}",
                     detail=(
                         "Your user crontab contains scheduled jobs."
                         + (f" Suspicious lines: {hits}" if hits else
@@ -281,6 +334,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title=f"Autostart entry: {entry}",
                     severity=Severity.MEDIUM if hits else Severity.INFO,
+                    key=f"persistence|autostart|{path}|{_digest(content)}",
                     detail=(
                         f"A desktop autostart entry will run at login. {exec_line}"
                         + (f" Suspicious content: {hits}" if hits else "")
@@ -295,16 +349,23 @@ def detect_persistence() -> list[Finding]:
     if os.path.isdir(sysd_user):
         for entry in sorted(os.listdir(sysd_user)):
             if entry.endswith(".service"):
+                path = os.path.join(sysd_user, entry)
+                try:
+                    with open(path, "r", errors="replace") as fh:
+                        content = fh.read()
+                except OSError:
+                    content = ""
                 findings.append(
                     Finding(
                         category="persistence",
                         title=f"systemd user service: {entry}",
                         severity=Severity.LOW,
+                        key=f"persistence|systemd-user|{path}|{_digest(content)}",
                         detail=(
                             f"A user-level systemd service '{entry}' is installed and "
                             "may start automatically. Confirm it is one you created."
                         ),
-                        evidence={"path": os.path.join(sysd_user, entry)},
+                        evidence={"path": path},
                         remediation="Inspect with 'systemctl --user cat' and disable if unknown.",
                     )
                 )
@@ -326,6 +387,7 @@ def detect_persistence() -> list[Finding]:
                     category="persistence",
                     title=f"Suspicious lines in {rc}",
                     severity=Severity.HIGH,
+                    key=f"persistence|rc|{path}|{_digest(chr(10).join(hits))}",
                     detail=(
                         f"Your {rc} contains lines that match known malicious "
                         f"patterns (download-and-run, reverse shells, etc.): {hits}"
@@ -341,7 +403,9 @@ def detect_persistence() -> list[Finding]:
 # 5. SUID/SGID root binaries in unexpected places
 # ---------------------------------------------------------------------------
 
-# A non-exhaustive allowlist of binaries commonly SUID-root on Linux.
+# A non-exhaustive allowlist of binaries commonly SUID-root on Linux. These are
+# expected ONLY in the OS-managed bin dirs below; the same name elsewhere (under
+# /usr/local, /opt or a temp dir) is treated as a masquerade, not waved through.
 _COMMON_SUID = {
     "sudo", "su", "passwd", "chsh", "chfn", "newgrp", "gpasswd", "mount",
     "umount", "ping", "ping6", "fusermount", "fusermount3", "pkexec",
@@ -349,51 +413,122 @@ _COMMON_SUID = {
     "polkit-agent-helper-1", "crontab", "at", "chrome-sandbox",
 }
 
-_SUID_SEARCH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin")
+# (zone, dirs) scanned shallowly. "os" = where distro-packaged SUID binaries
+# legitimately live; "local" = admin/third-party dirs, which SHADOW the OS dirs
+# on PATH, so a core-system name appearing here is suspicious.
+_SUID_BIN_ZONES = (
+    ("os", ("/usr/bin", "/bin", "/usr/sbin", "/sbin")),
+    ("local", ("/usr/local/bin", "/usr/local/sbin", "/opt")),
+)
+
+# Dirs that should contain NO SUID-root binary at all. These are world-writable
+# or runtime dirs; anything SUID-root here is suspicious whatever it is named,
+# which is exactly how a planted "su"/"bash" backdoor hides. Walked recursively
+# (bounded) because malware drops into subdirectories too.
+_SUID_FORBIDDEN_DIRS = ("/tmp", "/dev/shm", "/var/tmp", "/run")
+_SUID_WALK_BUDGET = 100_000  # cap on files examined, so a huge /tmp can't stall us
+
+
+def _make_suid_finding(path: str, name: str, st, zone: str) -> Finding | None:
+    """Build a finding for one SUID-root file, or None if it is expected."""
+    is_common = name in _COMMON_SUID
+    if zone == "forbidden":
+        severity = Severity.HIGH
+        title = f"SUID-root binary in a temp/world-writable dir: {path}"
+        detail = (
+            f"{path} is SUID and owned by root, yet it sits in a temporary or "
+            "world-writable directory where no legitimate SUID binary belongs. "
+            "Any user can run it as root. This is a classic privilege-escalation "
+            "backdoor — the name is irrelevant."
+        )
+    elif zone == "local" and is_common:
+        severity = Severity.HIGH
+        title = f"SUID-root masquerade of '{name}': {path}"
+        detail = (
+            f"{path} is a SUID-root copy of '{name}', a core system binary that "
+            "normally lives in /usr/bin or /bin. A SUID copy under a PATH directory "
+            "that precedes the system ones can shadow the real binary — a classic "
+            "masquerade / privilege-escalation trick."
+        )
+    elif is_common:
+        return None  # expected OS-managed SUID binary; not reported
+    else:
+        severity = Severity.MEDIUM
+        title = f"Unusual SUID-root binary: {name}"
+        detail = (
+            f"{path} is SUID and owned by root, so it runs with root privileges for "
+            "any user. It is not on the list of binaries commonly SUID on Linux. A "
+            "planted SUID binary is a classic privilege-escalation backdoor."
+        )
+    return Finding(
+        category="privilege",
+        title=title,
+        severity=severity,
+        key=f"privilege|suid|{path}",
+        detail=detail,
+        evidence={"path": path, "mode": oct(st.st_mode), "zone": zone},
+        remediation=(
+            "Verify the package that owns it (dpkg -S / rpm -qf). If nothing owns "
+            "it, treat it as highly suspicious: preserve a copy, then remove the "
+            "SUID bit (chmod u-s) or the file."
+        ),
+    )
 
 
 def detect_suid() -> list[Finding]:
     findings: list[Finding] = []
-    seen = set()
-    for d in _SUID_SEARCH_DIRS:
-        if not os.path.isdir(d):
-            continue
-        try:
-            entries = os.listdir(d)
-        except OSError:
-            continue
-        for name in entries:
-            path = os.path.join(d, name)
+    seen: set[str] = set()
+
+    def consider(path: str, zone: str, dedup: bool = True) -> None:
+        # Dedup by real path matters for the bin dirs (e.g. /bin -> /usr/bin
+        # merges and symlinks); in the recursive temp-dir walk each path is
+        # already unique, so we skip the costly realpath() per file there.
+        if dedup:
             real = os.path.realpath(path)
             if real in seen:
-                continue
+                return
             seen.add(real)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        # lstat, so symlinks (not regular files) are skipped — avoids counting a
+        # link to a system binary as a separate planted one.
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if (st.st_mode & stat.S_ISUID) and st.st_uid == 0:
+            finding = _make_suid_finding(path, os.path.basename(path), st, zone)
+            if finding is not None:
+                findings.append(finding)
+
+    # Shallow scan of the bin dirs (OS first, so canonical binaries are seen
+    # before any same-named copy under /usr/local or /opt).
+    for zone, dirs in _SUID_BIN_ZONES:
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
             try:
-                st = os.lstat(path)
+                entries = os.listdir(d)
             except OSError:
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if st.st_mode & stat.S_ISUID and st.st_uid == 0:
-                if name not in _COMMON_SUID:
-                    findings.append(
-                        Finding(
-                            category="privilege",
-                            title=f"Unusual SUID-root binary: {name}",
-                            severity=Severity.MEDIUM,
-                            detail=(
-                                f"{path} is SUID and owned by root, so it runs with "
-                                "root privileges for any user. It is not on the list "
-                                "of binaries commonly SUID on Linux. A planted SUID "
-                                "binary is a classic privilege-escalation backdoor."
-                            ),
-                            evidence={"path": path, "mode": oct(st.st_mode)},
-                            remediation=(
-                                "Verify the package that owns it (dpkg -S / rpm -qf). "
-                                "If nothing owns it, treat it as highly suspicious."
-                            ),
-                        )
-                    )
+            for name in entries:
+                consider(os.path.join(d, name), zone)
+
+    # Bounded recursive scan of the dirs that should hold no SUID-root binary.
+    budget = _SUID_WALK_BUDGET
+    for d in _SUID_FORBIDDEN_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):  # followlinks=False by default
+            for name in files:
+                consider(os.path.join(root, name), "forbidden", dedup=False)
+                budget -= 1
+                if budget <= 0:
+                    break
+            if budget <= 0:
+                break
+        if budget <= 0:
+            break
     return findings
 
 
@@ -580,6 +715,9 @@ def detect_ld_preload() -> list[Finding]:
                 category="ld-preload",
                 title=f"{var} set in running process(es)",
                 severity=sev,
+                # Identity is the (variable, value) pair, not the PIDs, which
+                # churn as processes restart. Keeps the baseline diff stable.
+                key=f"ld-preload|env|{var}={value}",
                 detail=detail,
                 evidence={"variable": var, "value": value, "pids": pids[:50]},
                 remediation=(
@@ -606,20 +744,21 @@ def detect_ld_preload() -> list[Finding]:
                 lines = fh.read().splitlines()
         except OSError:
             continue
-        found_vars = set()
+        found_vars: dict[str, list[str]] = {}
         for line in lines:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue  # ignore comments to avoid false positives
             match = _LD_PERSIST_RE.search(stripped)
             if match:
-                found_vars.add(match.group(1).upper())
+                found_vars.setdefault(match.group(1).upper(), []).append(stripped)
         for var in sorted(found_vars):
             findings.append(
                 Finding(
                     category="ld-preload",
                     title=f"{var} persisted in {path}",
                     severity=Severity.HIGH,
+                    key=f"ld-preload|persisted|{path}|{var}|{_digest(chr(10).join(found_vars[var]))}",
                     detail=(
                         f"{path} sets {var}. This makes a library preload persistent "
                         "across logins/reboots for affected shells (or the whole "
